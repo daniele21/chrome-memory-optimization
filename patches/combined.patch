@@ -1,0 +1,405 @@
+--- a/base/allocator/partition_allocator/src/partition_alloc/memory_reclaimer.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/memory_reclaimer.cc
+@@ -41,17 +41,25 @@
+ MemoryReclaimer::~MemoryReclaimer() = default;
+ 
+ void MemoryReclaimer::ReclaimAll() {
++  ReclaimAllAndGetDecommittedBytes();
++}
++
++size_t MemoryReclaimer::ReclaimAllAndGetDecommittedBytes() {
+   constexpr int kFlags = PurgeFlags::kDecommitEmptySlotSpans |
+                          PurgeFlags::kDiscardUnusedSystemPages |
+                          PurgeFlags::kAggressiveReclaim;
+-  Reclaim(kFlags);
++  return Reclaim(kFlags);
+ }
+ 
+ void MemoryReclaimer::ReclaimFast() {
++  ReclaimFastAndGetDecommittedBytes();
++}
++
++size_t MemoryReclaimer::ReclaimFastAndGetDecommittedBytes() {
+   constexpr int kFlags = PurgeFlags::kDecommitEmptySlotSpans |
+                          PurgeFlags::kDiscardUnusedSystemPages |
+                          PurgeFlags::kLimitDuration;
+-  Reclaim(kFlags);
++  return Reclaim(kFlags);
+ }
+ 
+ void MemoryReclaimer::ReclaimForTesting() {
+@@ -60,7 +68,7 @@
+   Reclaim(kFlags);
+ }
+ 
+-void MemoryReclaimer::Reclaim(int flags) {
++size_t MemoryReclaimer::Reclaim(int flags) {
+   internal::ScopedGuard lock(
+       lock_);  // Has to protect from concurrent (Un)Register calls.
+ 
+@@ -94,6 +102,7 @@
+     next_reclaim_interval_micros_.store(next_interval.InMicroseconds(),
+                                         std::memory_order_relaxed);
+   }
++  return total_decommitted_bytes;
+ }
+ 
+ void MemoryReclaimer::ResetForTesting() {
+--- a/base/allocator/partition_allocator/src/partition_alloc/memory_reclaimer.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/memory_reclaimer.h
+@@ -100,8 +100,12 @@
+ 
+   // Triggers an explicit reclaim now reclaiming all free memory
+   void ReclaimAll() PA_LOCKS_EXCLUDED(lock_);
++  size_t ReclaimAllAndGetDecommittedBytes() PA_LOCKS_EXCLUDED(lock_);
+   // Same as ReclaimNormal(), but return early if reclaim takes too long.
+   void ReclaimFast() PA_LOCKS_EXCLUDED(lock_);
++  // Reports bytes decommitted from empty slot spans by this invocation only.
++  // Does not include every discarded page or OS footprint changes.
++  size_t ReclaimFastAndGetDecommittedBytes() PA_LOCKS_EXCLUDED(lock_);
+   // Same as above, but does not limit reclaim time to avoid test flakiness.
+   void ReclaimForTesting() PA_LOCKS_EXCLUDED(lock_);
+ 
+@@ -109,7 +113,7 @@
+   MemoryReclaimer();
+   ~MemoryReclaimer();
+   // |flags| is an OR of base::PartitionPurgeFlags
+-  void Reclaim(int flags) PA_LOCKS_EXCLUDED(lock_);
++  size_t Reclaim(int flags) PA_LOCKS_EXCLUDED(lock_);
+   void ResetForTesting() PA_LOCKS_EXCLUDED(lock_);
+ 
+   // Computes the next periodic reclaim interval from `config`, the current
+--- a/base/allocator/partition_alloc_support.cc
++++ b/base/allocator/partition_alloc_support.cc
+@@ -146,6 +146,10 @@
+ // paste this minute.
+ constexpr base::TimeDelta kFirstPAPurgeOrReclaimDelay = base::Minutes(1);
+ 
++#if BUILDFLAG(IS_MAC)
++BASE_FEATURE(kMemoryLabBackgroundReclaim, FEATURE_DISABLED_BY_DEFAULT);
++#endif
++
+ #if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
+ // Only tolerate up to |total_size_of_committed_pages >>
+ // k***MaxEmptySlotSpansDirtyBytesShift| dirty bytes in empty slot
+@@ -270,13 +274,52 @@
+ }
+ 
+ void MemoryReclaimerSupport::SetForegrounded(bool in_foreground) {
++  if (in_foreground_ != in_foreground) {
++    ++memory_lab_background_generation_;
++  }
+   in_foreground_ = in_foreground;
+   if (in_foreground_) {
+     MaybeScheduleTask();
+   }
+ }
+ 
++void MemoryReclaimerSupport::StartMemoryLabBackgroundReclaim() {
++  if (in_foreground_) {
++    return;
++  }
++  const uint64_t generation = ++memory_lab_background_generation_;
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&MemoryReclaimerSupport::RunMemoryLabBackgroundReclaim,
++                     base::Unretained(this), generation),
++      base::Seconds(3));
++}
++
++void MemoryReclaimerSupport::RunMemoryLabBackgroundReclaim(
++    uint64_t generation) {
++  if (in_foreground_ || generation != memory_lab_background_generation_) {
++    return;
++  }
++  const auto start = base::TimeTicks::Now();
++  const size_t decommitted = ::partition_alloc::MemoryReclaimer::Instance()
++                                 ->ReclaimFastAndGetDecommittedBytes();
++  TRACE_EVENT_INSTANT("base", "MemoryLab.PA.BackgroundReclaim",
++                      "decommitted_bytes", static_cast<uint64_t>(decommitted),
++                      "elapsed_us",
++                      (base::TimeTicks::Now() - start).InMicroseconds(),
++                      "next_interval_us", base::Seconds(15).InMicroseconds(),
++                      "foreground", false);
++  // Use a normal delayed task instead of an idle task, but never loop faster
++  // than the delay or bypass foreground cancellation.
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&MemoryReclaimerSupport::RunMemoryLabBackgroundReclaim,
++                     base::Unretained(this), generation),
++      base::Seconds(15));
++}
++
+ void MemoryReclaimerSupport::ResetForTesting() {
++  ++memory_lab_background_generation_;
+   task_runner_ = nullptr;
+   has_pending_task_ = false;
+   in_foreground_ = true;
+@@ -286,7 +329,14 @@
+   TRACE_EVENT0("base", "partition_alloc::MemoryReclaimer::Reclaim()");
+   has_pending_task_ = false;
+ 
+-  ::partition_alloc::MemoryReclaimer::Instance()->ReclaimFast();
++  const auto start = base::TimeTicks::Now();
++  auto* reclaimer = ::partition_alloc::MemoryReclaimer::Instance();
++  const size_t decommitted = reclaimer->ReclaimFastAndGetDecommittedBytes();
++  TRACE_EVENT_INSTANT("base", "MemoryLab.PA.Reclaim", "decommitted_bytes",
++                      static_cast<uint64_t>(decommitted), "elapsed_us",
++                      (base::TimeTicks::Now() - start).InMicroseconds(),
++                      "next_interval_us", GetInterval().InMicroseconds(),
++                      "foreground", in_foreground_);
+   MaybeScheduleTask();
+ }
+ 
+@@ -1653,11 +1703,26 @@
+   // in the meantime, the worst case is a few more system calls.
+   //
+   // TODO(lizeb): Remove once/if the behavior of idle tasks changes.
+-  base::PostDelayedMemoryReductionTask(
+-      base::SingleThreadTaskRunner::GetCurrentDefault(), FROM_HERE,
+-      base::BindOnce(
+-          [] { ::partition_alloc::MemoryReclaimer::Instance()->ReclaimAll(); }),
+-      base::Seconds(10));
++#if BUILDFLAG(IS_MAC)
++  if (base::FeatureList::IsEnabled(kMemoryLabBackgroundReclaim)) {
++    MemoryReclaimerSupport::Instance().StartMemoryLabBackgroundReclaim();
++  } else
++#endif
++  {
++    base::PostDelayedMemoryReductionTask(
++        base::SingleThreadTaskRunner::GetCurrentDefault(), FROM_HERE,
++        base::BindOnce(
++            [] {
++              const auto start = base::TimeTicks::Now();
++              const size_t bytes = ::partition_alloc::MemoryReclaimer::Instance()
++                                       ->ReclaimAllAndGetDecommittedBytes();
++              TRACE_EVENT_INSTANT("base", "MemoryLab.PA.BackgroundBaseline",
++                                  "decommitted_bytes", static_cast<uint64_t>(bytes),
++                                  "elapsed_us",
++                                  (base::TimeTicks::Now() - start).InMicroseconds());
++            }),
++        base::Seconds(10));
++  }
+ 
+ #endif  // PA_CONFIG(THREAD_CACHE_SUPPORTED)
+   if (features::ShouldAdjustPartitionAllocSizeWhenInForeground()) {
+--- a/base/allocator/partition_alloc_support.h
++++ b/base/allocator/partition_alloc_support.h
+@@ -6,6 +6,7 @@
+ #define BASE_ALLOCATOR_PARTITION_ALLOC_SUPPORT_H_
+ 
+ #include <atomic>
++#include <cstdint>
+ #include <map>
+ #include <memory>
+ #include <string>
+@@ -291,6 +292,8 @@
+   ~MemoryReclaimerSupport();
+   void Start(scoped_refptr<TaskRunner> task_runner);
+   void SetForegrounded(bool in_foreground);
++  // Renderer main sequence only. A generation invalidates stale delayed tasks.
++  void StartMemoryLabBackgroundReclaim();
+ 
+   void ResetForTesting();
+   bool has_pending_task_for_testing() const { return has_pending_task_; }
+@@ -303,10 +306,12 @@
+  private:
+   void Run();
+   void MaybeScheduleTask(TimeDelta delay = TimeDelta());
++  void RunMemoryLabBackgroundReclaim(uint64_t generation);
+ 
+   scoped_refptr<TaskRunner> task_runner_;
+   bool in_foreground_ = true;
+   bool has_pending_task_ = false;
++  uint64_t memory_lab_background_generation_ = 0;
+ };
+ 
+ // The function here is called right before crashing with
+--- a/third_party/blink/renderer/platform/loader/fetch/memory_cache.cc
++++ b/third_party/blink/renderer/platform/loader/fetch/memory_cache.cc
+@@ -51,6 +51,8 @@
+ namespace blink {
+ 
+ namespace {
++
++BASE_FEATURE(kMemoryLabBlinkPressureBudget, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ // The set of traits that describes the behavior of MemoryCache.
+ constexpr base::MemoryConsumerTraits kMemoryCacheTraits(
+@@ -564,7 +566,12 @@
+ size_t MemoryCache::GetTargetStrongReferencesMaxSize() const {
+   const size_t baseline = static_cast<size_t>(
+       features::kMemoryCacheStrongReferenceTotalSizeThresholdParam.Get());
+-  return memory_limit().Scale(baseline);
++  const size_t target = memory_limit().Scale(baseline);
++  if (base::FeatureList::IsEnabled(kMemoryLabBlinkPressureBudget) &&
++      memory_limit() < base::MemoryLimit::NoPressureThreshold()) {
++    return target / 2;
++  }
++  return target;
+ }
+ 
+ void MemoryCache::OnReleaseMemory() {
+@@ -578,6 +585,10 @@
+   }
+ 
+   strong_references_max_size_ = GetTargetStrongReferencesMaxSize();
++  TRACE_EVENT_INSTANT("blink", "MemoryLab.Blink.PressureBudget",
++                      "limit_percent", memory_limit().percent(),
++                      "target_bytes",
++                      static_cast<uint64_t>(strong_references_max_size_));
+   PruneStrongReferences();
+ 
+   if (!base::ShouldUseStatefulMemoryPressure(kMemoryConsumerName)) {
+--- a/gpu/command_buffer/service/memory_cache.cc
++++ b/gpu/command_buffer/service/memory_cache.cc
+@@ -4,12 +4,29 @@
+ 
+ #include "gpu/command_buffer/service/memory_cache.h"
+ 
++#include "base/feature_list.h"
+ #include "base/memory_coordinator/memory_coordinator_features.h"
++#include "base/trace_event/trace_event.h"
+ #include "base/trace_event/memory_dump_manager.h"
+ #include "base/trace_event/memory_dump_request_args.h"
+ #include "gpu/command_buffer/service/service_utils.h"
+ 
+ namespace gpu {
++namespace {
++
++BASE_FEATURE(kMemoryLabGpuPressureBudget, base::FEATURE_DISABLED_BY_DEFAULT);
++
++size_t MemoryLabShaderCacheTarget(size_t max_size,
++                                 base::MemoryLimit memory_limit) {
++  const size_t target = UpdateShaderCacheSizeOnMemoryLimit(max_size, memory_limit);
++  if (base::FeatureList::IsEnabled(kMemoryLabGpuPressureBudget) &&
++      memory_limit < base::MemoryLimit::NoPressureThreshold()) {
++    return target / 2;
++  }
++  return target;
++}
++
++}  // namespace
+ 
+ MemoryCacheEntry::MemoryCacheEntry(std::string_view key,
+                                    base::span<const uint8_t> data)
+@@ -135,7 +152,7 @@
+   if (base::ShouldUseStatefulMemoryPressure(
+           kGpuChannelManagerMemoryConsumerName)) {
+     size_t target_limit =
+-        gpu::UpdateShaderCacheSizeOnMemoryLimit(max_size_, memory_limit);
++        MemoryLabShaderCacheTarget(max_size_, memory_limit);
+     // Ensure no memory is released during OnUpdateMemoryLimit.
+     size_limit_ = std::max(current_size_, target_limit);
+   }
+@@ -150,18 +167,26 @@
+     // When OnReleaseMemory() is called to explicitly free memory, we must
+     // update size_limit_ to the actual target limit before enforcing it.
+     size_limit_ =
+-        gpu::UpdateShaderCacheSizeOnMemoryLimit(max_size_, memory_limit);
++        MemoryLabShaderCacheTarget(max_size_, memory_limit);
+     while (current_size_ > size_limit_) {
+       EvictEntry(lru_.head()->value());
+     }
++    TRACE_EVENT_INSTANT("gpu", "MemoryLab.GPU.PressureBudget",
++                        "limit_percent", memory_limit.percent(),
++                        "target_bytes", static_cast<uint64_t>(size_limit_),
++                        "remaining_bytes", static_cast<uint64_t>(current_size_));
+     return;
+   }
+ 
+   size_t new_limit =
+-      gpu::UpdateShaderCacheSizeOnMemoryLimit(max_size_, memory_limit);
++      MemoryLabShaderCacheTarget(max_size_, memory_limit);
+   while (current_size_ > new_limit) {
+     EvictEntry(lru_.head()->value());
+   }
++  TRACE_EVENT_INSTANT("gpu", "MemoryLab.GPU.PressureBudget",
++                      "limit_percent", memory_limit.percent(),
++                      "target_bytes", static_cast<uint64_t>(new_limit),
++                      "remaining_bytes", static_cast<uint64_t>(current_size_));
+ }
+ 
+ void MemoryCache::OnMemoryDump(const std::string& dump_name,
+--- a/base/allocator/partition_alloc_support_unittest.cc
++++ b/base/allocator/partition_alloc_support_unittest.cc
+@@ -438,6 +438,29 @@
+   EXPECT_EQ(1u, task_environment_.GetPendingMainThreadTaskCount());
+ }
+ 
++TEST_F(MemoryReclaimerSupportTest, MemoryLabBackgroundCancelsOnForeground) {
++  auto& instance = MemoryReclaimerSupport::Instance();
++  instance.SetForegrounded(false);
++  instance.StartMemoryLabBackgroundReclaim();
++  EXPECT_EQ(1u, task_environment_.GetPendingMainThreadTaskCount());
++  instance.SetForegrounded(true);
++  task_environment_.FastForwardBy(base::Seconds(3));
++  EXPECT_EQ(0u, task_environment_.GetPendingMainThreadTaskCount());
++}
++
++TEST_F(MemoryReclaimerSupportTest, MemoryLabBackgroundRepeatsThenStops) {
++  auto& instance = MemoryReclaimerSupport::Instance();
++  instance.SetForegrounded(false);
++  instance.StartMemoryLabBackgroundReclaim();
++  task_environment_.FastForwardBy(base::Seconds(3));
++  EXPECT_EQ(1u, task_environment_.GetPendingMainThreadTaskCount());
++  task_environment_.FastForwardBy(base::Seconds(15));
++  EXPECT_EQ(1u, task_environment_.GetPendingMainThreadTaskCount());
++  instance.SetForegrounded(true);
++  task_environment_.FastForwardBy(base::Seconds(15));
++  EXPECT_EQ(0u, task_environment_.GetPendingMainThreadTaskCount());
++}
++
+ TEST(PartitionAllocSupportTest, GetProcessTypeIdentifierBrowser) {
+   test::ScopedCommandLine scoped_command_line;
+   EXPECT_EQ("browser", GetProcessTypeIdentifier());
+--- a/content/common/memory_coordinator/memory_coordinator_policy_manager.cc
++++ b/content/common/memory_coordinator/memory_coordinator_policy_manager.cc
+@@ -14,12 +14,17 @@
+ 
+ #include "base/check.h"
+ #include "base/check_op.h"
++#include "base/feature_list.h"
++#include "base/trace_event/trace_event.h"
+ #include "base/memory_coordinator/memory_coordinator_features.h"
+ #include "base/memory_coordinator/traits.h"
+ #include "content/common/memory_coordinator/memory_consumer_group_host.h"
+ #include "content/public/common/memory_coordinator/memory_coordinator_policy.h"
+ 
+ namespace content {
++namespace {
++BASE_FEATURE(kMemoryLabCoordinatorBudget, base::FEATURE_DISABLED_BY_DEFAULT);
++}  // namespace
+ 
+ // MemoryCoordinatorPolicyManager::GroupState ----------------------------------
+ 
+@@ -420,8 +425,16 @@
+ 
+     std::optional<base::MemoryLimit> new_effective_limit;
+     if (update.memory_limit) {
+-      new_effective_limit =
+-          group_state.SetMemoryLimitForPolicy(policy, *update.memory_limit);
++      base::MemoryLimit requested = *update.memory_limit;
++      // Target only the named recoverable Blink cache on a non-default,
++      // nonzero pressure limit. Normal and critical limits keep upstream semantics.
++      if (base::FeatureList::IsEnabled(kMemoryLabCoordinatorBudget) &&
++          group_state.consumer_name() == "MemoryCache" &&
++          requested.percent() > 0 &&
++          requested < base::MemoryLimit::NoPressureThreshold()) {
++        requested = base::MemoryLimit::FromPercent(requested.percent() * 3 / 4);
++      }
++      new_effective_limit = group_state.SetMemoryLimitForPolicy(policy, requested);
+     }
+ 
+     // Release requests are dropped while suppressed for the group, and replayed
+@@ -448,6 +461,10 @@
+     }
+ #endif
+ 
++    TRACE_EVENT_INSTANT("memory", "MemoryLab.MC.Update", "consumer",
++                        group_state.consumer_name(), "limit_percent",
++                        group_state.current_limit().percent(), "release",
++                        update.release_memory);
+     // Replace the policy request with the computed aggregate limit for the IPC.
+     update.memory_limit = new_effective_limit;
+     return false;

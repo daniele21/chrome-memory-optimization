@@ -1,0 +1,36 @@
+--- a/third_party/blink/renderer/platform/loader/fetch/memory_cache.cc
++++ b/third_party/blink/renderer/platform/loader/fetch/memory_cache.cc
+@@ -51,6 +51,8 @@
+ namespace blink {
+ 
+ namespace {
++
++BASE_FEATURE(kMemoryLabBlinkPressureBudget, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ // The set of traits that describes the behavior of MemoryCache.
+ constexpr base::MemoryConsumerTraits kMemoryCacheTraits(
+@@ -564,7 +566,12 @@
+ size_t MemoryCache::GetTargetStrongReferencesMaxSize() const {
+   const size_t baseline = static_cast<size_t>(
+       features::kMemoryCacheStrongReferenceTotalSizeThresholdParam.Get());
+-  return memory_limit().Scale(baseline);
++  const size_t target = memory_limit().Scale(baseline);
++  if (base::FeatureList::IsEnabled(kMemoryLabBlinkPressureBudget) &&
++      memory_limit() < base::MemoryLimit::NoPressureThreshold()) {
++    return target / 2;
++  }
++  return target;
+ }
+ 
+ void MemoryCache::OnReleaseMemory() {
+@@ -578,6 +585,10 @@
+   }
+ 
+   strong_references_max_size_ = GetTargetStrongReferencesMaxSize();
++  TRACE_EVENT_INSTANT("blink", "MemoryLab.Blink.PressureBudget",
++                      "limit_percent", memory_limit().percent(),
++                      "target_bytes",
++                      static_cast<uint64_t>(strong_references_max_size_));
+   PruneStrongReferences();
+ 
+   if (!base::ShouldUseStatefulMemoryPressure(kMemoryConsumerName)) {

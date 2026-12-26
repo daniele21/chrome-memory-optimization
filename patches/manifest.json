@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "upstream": "c6fa7ec2d01758cc8247ab1111557c31ece54258",
+  "v8_revision": "9985c229aff02a92b5264bd1a11aae89c2bc895b",
+  "series": [
+    "0001-pa-reclaim-telemetry.patch",
+    "0002-pa-background-reclaim.patch",
+    "0003-blink-pressure-budget.patch",
+    "0004-gpu-pressure-budget.patch",
+    "0005-coordinator-budget.patch"
+  ],
+  "combined_sha256": "f6c26ce378320572878c6a56ac8b96688be2a02b3e79b9462d03667db910f5f4",
+  "files": {
+    "base/allocator/partition_allocator/src/partition_alloc/memory_reclaimer.cc": {
+      "before": "7e830a37903e2e9ee1e22abb6827a0f7fc1434bb65467abf203c5551b782dbcb",
+      "after": "3efa3cec71f11854fb8f0e645bd1ebc6048ac647dbd14e84a226087eb1aaed79"
+    },
+    "base/allocator/partition_allocator/src/partition_alloc/memory_reclaimer.h": {
+      "before": "f9b81bbf87c339d93fa5df628a5eb9a4ebc3c80b88c628776564082cb9a950bf",
+      "after": "a53c87af593ce88e5954fe490fa1fc8b28e0adac67ca092c4343a1a670eca303"
+    },
+    "base/allocator/partition_alloc_support.cc": {
+      "before": "70e4ff7c8814a079fcab14655385ceb6bbee04a37d61d0ff4b19e1f45bd7f628",
+      "after": "9d06f8413454760f836fb783823da169479d3e53b05be26c21b0dda5c12ed0ce"
+    },
+    "base/allocator/partition_alloc_support.h": {
+      "before": "63cbebe25a42a28ed2f23f9f6714842a8168da8ea4a74b10000736dddedce3ec",
+      "after": "a187b5d3ff551036f29871058e5eabb8f2c5c62443930807eee8fea2af4947d4"
+    },
+    "third_party/blink/renderer/platform/loader/fetch/memory_cache.cc": {
+      "before": "c3628a4ab22cac9c7e7a1124d29b73d6a1664685921b2d5a44dd37c66ddee0ec",
+      "after": "bac7d0f6488d0b3d1cdac503cc638b41cf8de2ddb6391bf4c8bd6a4ba749a911"
+    },
+    "gpu/command_buffer/service/memory_cache.cc": {
+      "before": "f7981587b237c31772a97f92a9877982ab56101d155ff8b52529aff20c3e9b9a",
+      "after": "313855841a689327e9c25ec4a51b3e19bff54bf27f072c902b5c53aeeda20709"
+    },
+    "base/allocator/partition_alloc_support_unittest.cc": {
+      "before": "09cff0009a9e549fd182ff0b55fc5584fcbd640fe976dbeac728dacf603fe225",
+      "after": "3f939e72d681fb353644daab9658d36badb71d18697a099a6183d3b612bfa085"
+    },
+    "content/common/memory_coordinator/memory_coordinator_policy_manager.cc": {
+      "before": "eb9f1ee4571457efbdda8072726163fba864b29d1df8f93c88fca57746632abc",
+      "after": "bb75361d79a63e11c826d95a17d37caa586937c899c9614365c80da8c3d7d794"
+    }
+  }
+}
