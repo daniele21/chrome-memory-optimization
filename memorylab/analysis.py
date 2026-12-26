@@ -10,7 +10,9 @@ RULES = {"min_pairs": 5, "min_idle_saving_pct": 5, "min_idle_saving_mib": 64,
          "max_latency_regression_pct": 10, "latency_floor_ms": 10,
          "max_cpu_regression_pct": 10, "cpu_floor_s": 0.2,
          "max_peak_regression_pct": 5, "peak_floor_mib": 32,
-         "min_positive_pair_fraction": 0.8}
+         "min_positive_pair_fraction": 0.8,
+         "max_llm_tps_regression_pct":5,"max_llm_ttft_regression_pct":10,"llm_ttft_floor_ms":50,
+         "max_coload_footprint_regression_pct":5,"coload_floor_mib":32}
 
 
 def quantile(values, q):
@@ -22,7 +24,7 @@ def quantile(values, q):
     return ordered[lo] + (ordered[min(lo+1, len(ordered)-1)]-ordered[lo])*(i-lo)
 
 
-def summarize(samples, latencies, state_ok):
+def summarize(samples, latencies, state_ok, llm=None):
     if not samples or not latencies or any(not s["complete"] for s in samples):
         raise ValueError("Incomplete telemetry or latency probe")
     idle = [s for s in samples if s["phase"] == "idle"]
@@ -34,7 +36,7 @@ def summarize(samples, latencies, state_ok):
         for p in s["processes"]:
             key = (p["pid"], p["start_id"])
             cpu[key] = max(cpu.get(key, 0), p["cpu_s"])
-    return {
+    result = {
         "idle_mib": statistics.median(s["footprint_bytes"]/MIB for s in tail),
         "peak_mib": max(s["footprint_bytes"]/MIB for s in samples),
         "latency_p95_ms": quantile(latencies, .95),
@@ -43,6 +45,20 @@ def summarize(samples, latencies, state_ok):
         "idle_samples": len(idle), "samples": len(samples),
         "state_ok": bool(state_ok),
     }
+    if llm is not None:
+        coload=[s["footprint_bytes"]/MIB for s in samples if s["phase"]=="coload"]
+        if not llm or len(coload)<2:
+            raise ValueError("Incomplete co-load evidence")
+        for r in llm:
+            if any(not isinstance(r.get(k),(int,float)) or not math.isfinite(r[k]) or r[k]<=0
+                   for k in ("ttft_ms","tokens_per_second_e2e","completion_tokens","prompt_tokens","elapsed_s")):
+                raise ValueError("Invalid co-load measurement")
+        result.update({"coload_mib":statistics.median(coload),
+                       "llm_tps_e2e":statistics.median(r["tokens_per_second_e2e"] for r in llm),
+                       "llm_ttft_p95_ms":quantile([r["ttft_ms"] for r in llm],.95),
+                       "llm_token_counts":[[r["prompt_tokens"],r["completion_tokens"],r["finish_reason"]] for r in llm],
+                       "llm_models":[r["model"] for r in llm]})
+    return result
 
 
 def compare(manifests, rules=None, calibration=None):
@@ -82,15 +98,26 @@ def compare(manifests, rules=None, calibration=None):
         if len(identities) != 1:
             return result("INCONCLUSIVE", ["Variant changed during campaign"])
         treatment[variant] = next(iter(identities))
-    is_aa = base["config"].get("experiment") in {"aa", "pa-adaptive-aa"}
+    experiment=base["config"].get("experiment","")
+    is_aa = experiment=="aa" or experiment.endswith("-aa")
     if is_aa != (treatment["A"] == treatment["B"]):
         return result("INCONCLUSIVE", ["Treatment identities contradict experiment"])
     metrics = ["idle_mib", "peak_mib", "latency_p95_ms", "observed_cpu_s"]
+    coload=bool(base["config"].get("llm_url"))
+    if coload:
+        metrics += ["coload_mib","llm_tps_e2e","llm_ttft_p95_ms"]
     rows = []
     for i, p in sorted(pairs.items()):
         a, b = p["A"], p["B"]
         if a["position"] != (1 if i % 2 else 2) or b["position"] != (2 if i % 2 else 1):
             return result("INCONCLUSIVE", ["AB/BA order not respected"])
+        if coload:
+            for m in (a,b):
+                if (m["summary"].get("llm_models")!=[base["config"]["llm_model"]]*base["config"]["llm_requests"]
+                    or len(m["summary"].get("llm_token_counts",[]))!=base["config"]["llm_requests"]):
+                    return result("INCONCLUSIVE", ["Missing or different co-load model/token evidence"])
+            if a["summary"]["llm_token_counts"]!=b["summary"]["llm_token_counts"]:
+                return result("INCONCLUSIVE", ["Co-load token workload differs between arms"])
         for m in (a, b):
             if any(not isinstance(m["summary"].get(k), (int, float))
                    or not math.isfinite(m["summary"][k]) or m["summary"][k] < 0 for k in metrics):
@@ -123,9 +150,20 @@ def compare(manifests, rules=None, calibration=None):
         # Tail guard: median and each observed pair must stay within the larger of relative and absolute tolerance.
         if any(r["delta"][k] > max(r["A"][k]*rules[pct]/100, rules[floor]) for r in rows):
             reasons.append(f"{k} regression guard failed")
+    if coload:
+        for r in rows:
+            if r["delta"]["llm_tps_e2e"] < -r["A"]["llm_tps_e2e"]*rules["max_llm_tps_regression_pct"]/100:
+                reasons.append("LLM end-to-end throughput regression guard failed");break
+        for k,pct,floor in (("llm_ttft_p95_ms","max_llm_ttft_regression_pct","llm_ttft_floor_ms"),
+                            ("coload_mib","max_coload_footprint_regression_pct","coload_floor_mib")):
+            if any(r["delta"][k]>max(r["A"][k]*rules[pct]/100,rules[floor]) for r in rows):
+                reasons.append(f"{k} regression guard failed")
     if base["metric"] != "macos_sum_phys_footprint_bytes" or base["headless"] or base["trace"]:
         status = "DIAGNOSTIC_ONLY"
         reasons.append("Qualification requires headed macOS physical-footprint runs without tracing")
+    elif experiment not in {"aa","custom-build"} and not base["config"].get("build_receipt_verified"):
+        status = "DIAGNOSTIC_ONLY"
+        reasons.append("Pinned feature qualification requires a matching build receipt")
     elif is_aa:
         status = "CALIBRATION"
         reasons = ["Identical treatment A/A; deltas estimate repeatability, not value."]
@@ -151,11 +189,19 @@ def compare(manifests, rules=None, calibration=None):
                     status="INCONCLUSIVE"
                     reasons.append(f"A/A idle noise ({noise:.1f} MiB) comparable to threshold or gain")
                 # A/A guards apply to absolute noise in both directions.
-                for k, pct, floor in (
+                guard_specs=[
                     ("peak_mib","max_peak_regression_pct","peak_floor_mib"),
                     ("latency_p95_ms","max_latency_regression_pct","latency_floor_ms"),
                     ("observed_cpu_s","max_cpu_regression_pct","cpu_floor_s"),
-                ):
+                ]
+                if coload:
+                    guard_specs.extend([("llm_ttft_p95_ms","max_llm_ttft_regression_pct","llm_ttft_floor_ms"),
+                                        ("coload_mib","max_coload_footprint_regression_pct","coload_floor_mib")])
+                    m=c["metrics"]["llm_tps_e2e"]
+                    if max(abs(m["min_delta"]),abs(m["max_delta"])) > m["A"]*rules["max_llm_tps_regression_pct"]/100:
+                        status="INCONCLUSIVE"
+                        reasons.append("A/A LLM throughput noise exceeds guard")
+                for k,pct,floor in guard_specs:
                     m=c["metrics"][k]
                     if max(abs(m["min_delta"]),abs(m["max_delta"])) > max(m["A"]*rules[pct]/100,rules[floor]):
                         status="INCONCLUSIVE"
@@ -174,6 +220,7 @@ def write_report(result, destination):
         body.append(f"<tr><td>{esc(k)}</td><td>{v['A']:.2f}</td><td>{v['B']:.2f}</td>"
                     f"<td>{v['paired_delta']:+.2f}</td><td>{v['paired_pct']:+.1f}%</td>"
                     f"<td>{v['min_delta']:+.2f} / {v['max_delta']:+.2f}</td></tr>")
+    metric_headers="".join(f"<th>{esc(k)}</th>" for k in result.get("metrics",{}))
     pair_rows = []
     for r in result.get("details", []):
         pair_rows.append("<tr><td>%s</td>%s</tr>" % (r["pair"], "".join(
@@ -190,7 +237,7 @@ th:first-child,td:first-child{{text-align:left}}h1{{font-size:28px}}code,pre{{ba
 <p>Paired runs: {esc(result.get('pairs',0))}. Screening only, not a significance test or proof of general improvement.</p>
 <ul>{reasons}</ul><h2>Paired measurements</h2><table><thead><tr><th>Metric</th><th>A median</th><th>B median</th>
 <th>Median paired delta</th><th>Median paired %</th><th>Min / max delta</th></tr></thead><tbody>{''.join(body)}</tbody></table>
-<h2>Pair deltas (B - A)</h2><table><tr><th>Pair</th><th>Idle MiB</th><th>Peak MiB</th><th>p95 ms</th><th>Observed CPU s</th></tr>{''.join(pair_rows)}</table>
+<h2>Pair deltas (B - A)</h2><table><tr><th>Pair</th>{metric_headers}</tr>{''.join(pair_rows)}</table>
 <details><summary>Decision rules</summary><pre>{rules}</pre></details>
 <p>CPU is an observed lower bound; processes that start and exit between samples may be missed.
 Sum of macOS per-process footprint is a consistent proxy, not a unique physical-page accounting.</p></html>""")

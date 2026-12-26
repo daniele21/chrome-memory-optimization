@@ -1,5 +1,6 @@
 """Isolated browser runner, raw telemetry, CDP MemoryInfra traces."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import platform
@@ -13,6 +14,7 @@ from .analysis import summarize
 from .diagnostics import timeline
 from .telemetry import ProcessReader, aggregate, command, system_sample, MIB
 from .workload import PAGE, local_server
+from .coload import requests as llm_requests
 
 
 def sha(path):
@@ -77,7 +79,7 @@ class Trace:
         self.cdp.send("Tracing.start", {
             "transferMode": "ReturnAsStream", "streamFormat": "json",
             "traceConfig": {"includedCategories": ["disabled-by-default-memory-infra",
-                                                 "memory-infra", "base", "v8"],
+                                                 "memory-infra", "base", "v8", "blink", "gpu", "memory", "disabled-by-default-v8.gc"],
                             "recordMode": "recordUntilFull",
                             "traceBufferSizeInKb": 65536}})
 
@@ -135,6 +137,7 @@ def run_one(path, binary, variant, pair, position, campaign, config, flags, upst
     target = path/"manifest.json"
     target.write_text(json.dumps(manifest, indent=2))
     samples, latencies, checks, page_checks = [], [], [], []
+    llm=[]
     start = time.monotonic()
 
     def sample(cdp, phase, f):
@@ -182,6 +185,12 @@ def run_one(path, binary, variant, pair, position, campaign, config, flags, upst
                             page.goto(url, wait_until="load")
                             page.evaluate("([mb,nodes]) => allocateLab(mb,nodes)",
                                           [config["payload_mib"], config["nodes"]])
+                            if config["scenario"]=="js-churn":
+                                page.evaluate("units => objectsLab(units)",config["units"])
+                            if config["scenario"]=="image-cache":
+                                page.evaluate("units => imagesLab(units)",config["units"])
+                            if config["scenario"]=="gpu-shader":
+                                page.evaluate("units => shadersLab(units)",config["units"])
                             pages.append(page)
                             expected.append(page.evaluate("stateLab()"))
                             sample(cdp, "loading", raw)
@@ -211,6 +220,15 @@ def run_one(path, binary, variant, pair, position, campaign, config, flags, upst
                             sample(cdp, "released", raw)
                             if trace:
                                 trace.dump("released")
+                        if config.get("pressure","none")!="none":
+                            session=ctx.new_cdp_session(pages[-1])
+                            try:
+                                session.send("Memory.simulatePressureNotification",{"level":config["pressure"]})
+                            finally:
+                                session.detach()
+                            sample(cdp,"sim_pressure",raw)
+                            if trace:
+                                trace.dump("sim_pressure")
                         idle_until = time.monotonic() + config["idle_s"]
                         while True:
                             sample(cdp, "idle", raw)
@@ -220,6 +238,19 @@ def run_one(path, binary, variant, pair, position, campaign, config, flags, upst
                             pages[-1].wait_for_timeout(1000*min(config["interval_s"], remaining))
                         if trace:
                             trace.dump("idle")
+                        if config.get("llm_url"):
+                            # Server must already be running with the exact selected model loaded.
+                            # Only the HTTP request is concurrent; browser CDP stays on its own sequence.
+                            with ThreadPoolExecutor(max_workers=1) as pool:
+                                future=pool.submit(llm_requests,config["llm_url"],config["llm_model"],
+                                                   config["llm_tokens"],config["llm_requests"])
+                                while not future.done():
+                                    sample(cdp,"coload",raw)
+                                    pages[-1].wait_for_timeout(1000*config["interval_s"])
+                                llm=future.result()
+                                sample(cdp,"coload",raw)
+                            if trace:
+                                trace.dump("coload")
                         # Reactivate and verify every page's identity/state; never hide reloads.
                         for page, before in zip(pages, expected):
                             page.bring_to_front()
@@ -243,7 +274,8 @@ def run_one(path, binary, variant, pair, position, campaign, config, flags, upst
                         browser.close()
                 finally:
                     stop_browser(proc)
-        manifest["summary"] = summarize(samples, latencies, all(checks) and len(checks)==config["tabs"])
+        manifest["summary"] = summarize(samples, latencies, all(checks) and len(checks)==config["tabs"],
+                                        llm=llm if config.get("llm_url") else None)
         manifest["status"] = "complete"
     except (Exception, KeyboardInterrupt) as exc:
         # Keep raw partial data, but do not claim a successful measurement.
@@ -254,6 +286,8 @@ def run_one(path, binary, variant, pair, position, campaign, config, flags, upst
             raise
     finally:
         (path/"latencies.json").write_text(json.dumps(latencies))
+        if config.get("llm_url"):
+            (path/"llm.json").write_text(json.dumps(llm,indent=2))
         (path/"page-checks.json").write_text(json.dumps(page_checks, indent=2))
         target.write_text(json.dumps(manifest, indent=2, allow_nan=False))
         timeline(samples, path/"timeline.html")

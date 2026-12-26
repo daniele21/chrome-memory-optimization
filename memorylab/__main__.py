@@ -8,11 +8,13 @@ import uuid
 from pathlib import Path
 
 from .analysis import compare, write_report, summarize
-from .diagnostics import extract, timeline
+from .diagnostics import extract, extract_events, timeline
+from .source import EXPERIMENTS, treatment, patch_source, build_receipt, digest
+from .coload import endpoint
+from .dashboard import dashboard
 from .runner import run_one, host_identity
 from .telemetry import ProcessReader, aggregate, live_chrome_processes, system_sample, command, MIB
 
-FEATURE = "PartitionAllocAdaptiveMemoryReclaimInterval"
 
 
 def bounded_number(value, lo, hi, kind):
@@ -32,29 +34,26 @@ def validate_binary(path):
 def preflight(args):
     a = validate_binary(args.baseline)
     b = validate_binary(args.candidate or args.baseline)
+    if bool(args.llm_url)!=bool(args.llm_model):
+        raise ValueError("Provide both --llm-url and --llm-model")
+    if args.llm_url:
+        endpoint(args.llm_url)
+    if args.scenario in {"js-churn","image-cache","gpu-shader"} and args.tabs*args.units>512:
+        raise ValueError("Special workload cap: tabs * units <= 512")
     if args.tabs * args.payload_mib > 2048:
         raise ValueError("Synthetic payload exceeds 2048 MiB safety cap")
     if args.idle_s < 2*args.interval_s:
         raise ValueError("Idle duration must allow at least three samples")
     flags_a, flags_b = [], []
     upstream = args.upstream
-    if args.experiment in {"pa-adaptive", "pa-adaptive-aa"}:
+    state, patch_hash = None, None
+    if args.experiment not in {"aa","custom-build"}:
         if a != b or not args.source_dir:
-            raise ValueError("pa-adaptive requires one identical executable and --source-dir")
-        src = Path(args.source_dir).expanduser().resolve()
-        src_head = command("git", "-C", str(src), "rev-parse", "HEAD")
-        dirty = command("git", "-C", str(src), "status", "--porcelain", "--untracked-files=no")
-        if not src_head or dirty != "":
-            raise ValueError("Use a clean pinned Chromium checkout")
-        # Verify feature exists at checkout, not just current upstream docs.
-        content = (src/"base/allocator/partition_alloc_features.cc").read_text()
-        if not re.search(r"BASE_FEATURE\(\s*k"+FEATURE+r"\s*,", content):
-            raise ValueError("Feature is absent in this source revision")
-        if args.upstream not in ("stock", src_head):
-            raise ValueError("--upstream does not match source HEAD")
-        upstream = src_head
-        flags_a = ["--disable-features="+FEATURE]
-        flags_b = (flags_a[:] if args.experiment=="pa-adaptive-aa" else ["--enable-features="+FEATURE])
+            raise ValueError("Feature experiments require one identical executable and --source-dir")
+        flags_a,flags_b,pinned,state,patch_hash=treatment(args.source_dir,args.experiment,args.pressure)
+        if args.upstream not in ("stock",pinned):
+            raise ValueError("--upstream does not match pinned revision")
+        upstream=pinned
     elif args.experiment == "custom-build":
         if a == b or not re.fullmatch(r"[a-fA-F0-9]{40}", upstream):
             raise ValueError("custom-build requires distinct executables and full --upstream commit SHA")
@@ -62,23 +61,33 @@ def preflight(args):
             raise ValueError("Provide distinct --build-a / --build-b identifiers (patch/build provenance)")
     elif a != b:
         raise ValueError("AA calibration requires the same executable")
-    return a, b, flags_a, flags_b, upstream
+    if args.build_receipt:
+        receipt=json.loads(Path(args.build_receipt).read_text())
+        if (receipt.get("binary_sha256")!=digest(a) or receipt.get("upstream")!=upstream
+            or receipt.get("source_state")!=state or receipt.get("patch_sha256")!=patch_hash or a!=b):
+            raise ValueError("Build receipt does not match the candidate source/binary")
+        args.build_a=args.build_b="gn:"+receipt["gn_args_sha256"]+":"+receipt["binary_sha256"]
+    return a, b, flags_a, flags_b, upstream, state, patch_hash
 
 
 def campaign(args):
-    a,b,flags_a,flags_b,upstream = preflight(args)
+    a,b,flags_a,flags_b,upstream,state,patch_hash = preflight(args)
     calibration=load_manifests(Path(args.calibration)) if args.calibration else None
     if calibration is not None and compare(calibration)["status"]!="CALIBRATION":
         raise ValueError("Calibration must be a complete qualifying A/A campaign")
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=False)
     config = {k:getattr(args,k) for k in ("scenario","tabs","payload_mib","nodes",
-                                         "idle_s","interval_s","probes","headless","trace","experiment")}
+                                         "idle_s","interval_s","probes","headless","trace","experiment","pressure","units","llm_url","llm_model","llm_tokens","llm_requests")}
     config["rest_s"] = args.rest_s
+    config["source_state"],config["patch_sha256"] = state,patch_hash
+    config["build_receipt_verified"] = bool(args.build_receipt)
     config["pairs_planned"] = args.pairs
     identifier = uuid.uuid4().hex
     (out/"campaign.json").write_text(json.dumps({"id":identifier,"config":config,
                                                   "host":host_identity(),"upstream":upstream}, indent=2))
+    if args.build_receipt:
+        (out/"build-receipt.json").write_text(Path(args.build_receipt).read_text())
     if calibration is not None:
         (out/"calibration-manifests.json").write_text(json.dumps(calibration, indent=2))
     manifests = []
@@ -89,7 +98,7 @@ def campaign(args):
                 time.sleep(args.rest_s)
             m = run_one(out/f"pair-{pair:02d}-{variant}", a if variant=="A" else b,
                         variant, pair, pos, identifier, config, flags_a if variant=="A" else flags_b,
-                        upstream, (args.build_a if variant=="A" or args.experiment in {"aa","pa-adaptive-aa"} else args.build_b) or
+                        upstream, (args.build_a if variant=="A" or (args.experiment=="aa" or args.experiment.endswith("-aa")) else args.build_b) or
                         ("reported-"+upstream))
             manifests.append(m)
             if m["status"] != "complete":
@@ -107,11 +116,19 @@ def load_manifests(out):
         m=json.loads(p.read_text())
         if m.get("status")=="complete":
             try:
+                if m["config"].get("build_receipt_verified"):
+                    receipt=json.loads((out/"build-receipt.json").read_text())
+                    if (receipt.get("binary_sha256")!=m["binary_sha256"] or receipt.get("upstream")!=m["upstream"]
+                        or receipt.get("patch_sha256")!=m["config"].get("patch_sha256")
+                        or receipt.get("source_state")!=m["config"].get("source_state")
+                        or m["build_id"]!="gn:"+receipt["gn_args_sha256"]+":"+receipt["binary_sha256"]):
+                        raise ValueError("Build receipt mismatch")
                 samples=[json.loads(line) for line in (p.parent/"samples.jsonl").read_text().splitlines()]
                 latency=json.loads((p.parent/"latencies.json").read_text())
                 checks=json.loads((p.parent/"page-checks.json").read_text())
                 ok=(len(checks)==m["config"]["tabs"] and all(c["before"]==c["after"] and c["state_ok"] for c in checks))
-                rebuilt=summarize(samples,latency,ok)
+                llm=json.loads((p.parent/"llm.json").read_text()) if m["config"].get("llm_url") else None
+                rebuilt=summarize(samples,latency,ok,llm=llm)
                 if rebuilt!=m["summary"]:
                     raise ValueError("Raw data does not reproduce summary")
             except (OSError,ValueError,KeyError,TypeError):
@@ -172,14 +189,15 @@ def main():
     p=sub.add_parser("campaign")
     p.add_argument("--baseline",required=True,help="Absolute browser executable (not .app)")
     p.add_argument("--candidate")
-    p.add_argument("--experiment",choices=["aa","pa-adaptive-aa","pa-adaptive","custom-build"],default="aa")
+    p.add_argument("--experiment",choices=EXPERIMENTS,default="aa")
     p.add_argument("--upstream",default="stock")
     p.add_argument("--source-dir")
     p.add_argument("--calibration",help="Completed matching A/A campaign (required for candidate PASS_SCREENING)")
     p.add_argument("--build-a")
+    p.add_argument("--build-receipt",help="Verified local build-receipt JSON for single-binary feature experiments")
     p.add_argument("--build-b")
     p.add_argument("--output",required=True)
-    p.add_argument("--scenario",choices=["multi-tab","multi-window","release"],default="release")
+    p.add_argument("--scenario",choices=["multi-tab","multi-window","release","js-churn","image-cache","gpu-shader"],default="release")
     p.add_argument("--pairs",type=lambda s:bounded_number(s,1,30,int),default=5)
     p.add_argument("--tabs",type=lambda s:bounded_number(s,1,32,int),default=8)
     p.add_argument("--payload-mib",type=lambda s:bounded_number(s,1,256,int),default=32)
@@ -188,6 +206,14 @@ def main():
     p.add_argument("--interval-s",type=lambda s:bounded_number(s,.5,30,float),default=5)
     p.add_argument("--rest-s",type=lambda s:bounded_number(s,0,600,float),default=15)
     p.add_argument("--probes",type=lambda s:bounded_number(s,5,50,int),default=5)
+    p.add_argument("--pressure",choices=["none","moderate","critical"],default="none",
+                   help="Simulated CDP browser memory pressure (not OS memory pressure)")
+    p.add_argument("--units",type=lambda s:bounded_number(s,1,128,int),default=24,
+                   help="Object chunks / image resources / shader programs per tab")
+    p.add_argument("--llm-url",help="Optional loopback OpenAI-compatible base URL, e.g. http://127.0.0.1:1235/v1")
+    p.add_argument("--llm-model")
+    p.add_argument("--llm-tokens",type=lambda s:bounded_number(s,8,512,int),default=64)
+    p.add_argument("--llm-requests",type=lambda s:bounded_number(s,1,5,int),default=2)
     p.add_argument("--headless",action="store_true")
     p.add_argument("--trace",action="store_true",help="Diagnostic MemoryInfra trace; never qualifies")
     p.set_defaults(fn=campaign)
@@ -203,6 +229,22 @@ def main():
     p.add_argument("trace")
     p.add_argument("--output",required=True)
     p.set_defaults(fn=inspect_trace)
+    p=sub.add_parser("source")
+    p.add_argument("operation",choices=["status","apply","revert"])
+    p.add_argument("--source-dir",required=True)
+    p.set_defaults(fn=lambda a: (print(patch_source(a.source_dir,a.operation)) or 0))
+    p=sub.add_parser("build-receipt")
+    p.add_argument("--source-dir",required=True)
+    p.add_argument("--output-dir",required=True)
+    p.set_defaults(fn=lambda a: (print(build_receipt(a.source_dir,a.output_dir)["binary_sha256"]) or 0))
+    p=sub.add_parser("inspect-events")
+    p.add_argument("trace")
+    p.add_argument("--output",required=True)
+    p.set_defaults(fn=lambda a: (print(extract_events(a.trace,a.output)["counts"]) or 0))
+    p=sub.add_parser("dashboard")
+    p.add_argument("--results",required=True)
+    p.add_argument("--output",required=True)
+    p.set_defaults(fn=lambda a: (print(dashboard(a.results,a.output,load_manifests,compare)) or 0))
     args=parser.parse_args()
     try:
         return args.fn(args)

@@ -1,0 +1,89 @@
+--- a/base/allocator/partition_allocator/src/partition_alloc/memory_reclaimer.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/memory_reclaimer.cc
+@@ -41,17 +41,25 @@
+ MemoryReclaimer::~MemoryReclaimer() = default;
+ 
+ void MemoryReclaimer::ReclaimAll() {
++  ReclaimAllAndGetDecommittedBytes();
++}
++
++size_t MemoryReclaimer::ReclaimAllAndGetDecommittedBytes() {
+   constexpr int kFlags = PurgeFlags::kDecommitEmptySlotSpans |
+                          PurgeFlags::kDiscardUnusedSystemPages |
+                          PurgeFlags::kAggressiveReclaim;
+-  Reclaim(kFlags);
++  return Reclaim(kFlags);
+ }
+ 
+ void MemoryReclaimer::ReclaimFast() {
++  ReclaimFastAndGetDecommittedBytes();
++}
++
++size_t MemoryReclaimer::ReclaimFastAndGetDecommittedBytes() {
+   constexpr int kFlags = PurgeFlags::kDecommitEmptySlotSpans |
+                          PurgeFlags::kDiscardUnusedSystemPages |
+                          PurgeFlags::kLimitDuration;
+-  Reclaim(kFlags);
++  return Reclaim(kFlags);
+ }
+ 
+ void MemoryReclaimer::ReclaimForTesting() {
+@@ -60,7 +68,7 @@
+   Reclaim(kFlags);
+ }
+ 
+-void MemoryReclaimer::Reclaim(int flags) {
++size_t MemoryReclaimer::Reclaim(int flags) {
+   internal::ScopedGuard lock(
+       lock_);  // Has to protect from concurrent (Un)Register calls.
+ 
+@@ -94,6 +102,7 @@
+     next_reclaim_interval_micros_.store(next_interval.InMicroseconds(),
+                                         std::memory_order_relaxed);
+   }
++  return total_decommitted_bytes;
+ }
+ 
+ void MemoryReclaimer::ResetForTesting() {
+--- a/base/allocator/partition_allocator/src/partition_alloc/memory_reclaimer.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/memory_reclaimer.h
+@@ -100,8 +100,12 @@
+ 
+   // Triggers an explicit reclaim now reclaiming all free memory
+   void ReclaimAll() PA_LOCKS_EXCLUDED(lock_);
++  size_t ReclaimAllAndGetDecommittedBytes() PA_LOCKS_EXCLUDED(lock_);
+   // Same as ReclaimNormal(), but return early if reclaim takes too long.
+   void ReclaimFast() PA_LOCKS_EXCLUDED(lock_);
++  // Reports bytes decommitted from empty slot spans by this invocation only.
++  // Does not include every discarded page or OS footprint changes.
++  size_t ReclaimFastAndGetDecommittedBytes() PA_LOCKS_EXCLUDED(lock_);
+   // Same as above, but does not limit reclaim time to avoid test flakiness.
+   void ReclaimForTesting() PA_LOCKS_EXCLUDED(lock_);
+ 
+@@ -109,7 +113,7 @@
+   MemoryReclaimer();
+   ~MemoryReclaimer();
+   // |flags| is an OR of base::PartitionPurgeFlags
+-  void Reclaim(int flags) PA_LOCKS_EXCLUDED(lock_);
++  size_t Reclaim(int flags) PA_LOCKS_EXCLUDED(lock_);
+   void ResetForTesting() PA_LOCKS_EXCLUDED(lock_);
+ 
+   // Computes the next periodic reclaim interval from `config`, the current
+--- a/base/allocator/partition_alloc_support.cc
++++ b/base/allocator/partition_alloc_support.cc
+@@ -286,7 +286,14 @@
+   TRACE_EVENT0("base", "partition_alloc::MemoryReclaimer::Reclaim()");
+   has_pending_task_ = false;
+ 
+-  ::partition_alloc::MemoryReclaimer::Instance()->ReclaimFast();
++  const auto start = base::TimeTicks::Now();
++  auto* reclaimer = ::partition_alloc::MemoryReclaimer::Instance();
++  const size_t decommitted = reclaimer->ReclaimFastAndGetDecommittedBytes();
++  TRACE_EVENT_INSTANT("base", "MemoryLab.PA.Reclaim", "decommitted_bytes",
++                      static_cast<uint64_t>(decommitted), "elapsed_us",
++                      (base::TimeTicks::Now() - start).InMicroseconds(),
++                      "next_interval_us", GetInterval().InMicroseconds(),
++                      "foreground", in_foreground_);
+   MaybeScheduleTask();
+ }
+ 

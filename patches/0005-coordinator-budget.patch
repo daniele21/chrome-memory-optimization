@@ -1,0 +1,50 @@
+--- a/content/common/memory_coordinator/memory_coordinator_policy_manager.cc
++++ b/content/common/memory_coordinator/memory_coordinator_policy_manager.cc
+@@ -14,12 +14,17 @@
+ 
+ #include "base/check.h"
+ #include "base/check_op.h"
++#include "base/feature_list.h"
++#include "base/trace_event/trace_event.h"
+ #include "base/memory_coordinator/memory_coordinator_features.h"
+ #include "base/memory_coordinator/traits.h"
+ #include "content/common/memory_coordinator/memory_consumer_group_host.h"
+ #include "content/public/common/memory_coordinator/memory_coordinator_policy.h"
+ 
+ namespace content {
++namespace {
++BASE_FEATURE(kMemoryLabCoordinatorBudget, base::FEATURE_DISABLED_BY_DEFAULT);
++}  // namespace
+ 
+ // MemoryCoordinatorPolicyManager::GroupState ----------------------------------
+ 
+@@ -420,8 +425,16 @@
+ 
+     std::optional<base::MemoryLimit> new_effective_limit;
+     if (update.memory_limit) {
+-      new_effective_limit =
+-          group_state.SetMemoryLimitForPolicy(policy, *update.memory_limit);
++      base::MemoryLimit requested = *update.memory_limit;
++      // Target only the named recoverable Blink cache on a non-default,
++      // nonzero pressure limit. Normal and critical limits keep upstream semantics.
++      if (base::FeatureList::IsEnabled(kMemoryLabCoordinatorBudget) &&
++          group_state.consumer_name() == "MemoryCache" &&
++          requested.percent() > 0 &&
++          requested < base::MemoryLimit::NoPressureThreshold()) {
++        requested = base::MemoryLimit::FromPercent(requested.percent() * 3 / 4);
++      }
++      new_effective_limit = group_state.SetMemoryLimitForPolicy(policy, requested);
+     }
+ 
+     // Release requests are dropped while suppressed for the group, and replayed
+@@ -448,6 +461,10 @@
+     }
+ #endif
+ 
++    TRACE_EVENT_INSTANT("memory", "MemoryLab.MC.Update", "consumer",
++                        group_state.consumer_name(), "limit_percent",
++                        group_state.current_limit().percent(), "release",
++                        update.release_memory);
+     // Replace the policy request with the computed aggregate limit for the IPC.
+     update.memory_limit = new_effective_limit;
+     return false;

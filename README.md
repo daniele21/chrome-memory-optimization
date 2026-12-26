@@ -5,7 +5,8 @@ A measurement-first laboratory for Chromium memory efficiency on Apple Silicon. 
 ## Status
 
 - **Implemented:** macOS native process footprint collector, Linux PSS diagnostic fallback, read-only live monitor, isolated synthetic workload runner, paired A/B comparison, MemoryInfra tracing, offline HTML reports and raw evidence.
-- **Not yet qualified:** actual Apple Silicon runs; feature activation and savings are not established. No custom Chromium C++ patch is included yet. The initial candidate toggles an existing upstream allocator feature on revisions that contain it.
+- **Implemented, experimental:** pinned Chromium C++ patchset for reclaimer telemetry, background renderer reclaim, Blink pressure budget, GPU shader-cache pressure budget and browser Memory Coordinator dispatch/budget. All behavior changes default off. V8 reducer A/B, local inference co-load, opportunity-specific workload and campaign ledger/Pareto support are also implemented.
+- **Not yet qualified:** C++ patches apply cleanly to the exact upstream file contents and include scheduler cancellation tests, but the full native build, real browser trace and Apple Silicon campaigns must still run. Runtime activation and savings are not established.
 - **Safety:** separate temporary profile, ephemeral localhost CDP endpoint and local workload server; never attach to or modify the user's normal session in campaigns. Live monitoring only reads OS counters. No sandbox-disabling flags. Results stay local and are gitignored.
 
 ## Setup on a Mac
@@ -74,21 +75,28 @@ python -m memorylab inspect-trace results/trace-001/pair-01-A/trace.json \
 
 Open trace.json in [Perfetto](https://ui.perfetto.dev/) locally. MemoryInfra detailed dumps are requested at loaded, released (release scenario), idle and end. Dump GUID/stage mapping lives in dump-index.json. Raw allocator nodes may overlap; never sum all sizes. The extractor reads legacy JSON scalars; if a release emits a different format, it fails rather than inventing data. The trace may include local machine details; inspect before sharing.
 
-## 4. First low-level candidate: PartitionAlloc adaptive reclaim
+## 4. Low-level candidates and pinned build
+
+See [Low-level experiments and build guide](docs/LOW_LEVEL.md) for all patches, the pinned checkout, apply/revert commands, and exact A/A and A/B templates. The v0.2 source preflight requires that exact pinned revision; use the build helper and receipt for qualification.
+
+### First candidate: PartitionAlloc adaptive reclaim
 
 This experiment uses the **same pinned Chromium binary** with an upstream allocator feature explicitly disabled (A) or enabled (B). It requires a verified source checkout containing the feature. See [experiment PA-001](experiments/PA-001.md) for hypotheses, build setup and runtime evidence requirements.
 
 ```bash
 CHROMIUM_SRC="$HOME/Personal/chromium/src"
 CHROMIUM="$CHROMIUM_SRC/out/MemoryLab/Chromium.app/Contents/MacOS/Chromium"
+RECEIPT="$CHROMIUM_SRC/out/MemoryLab/memorylab-build.json"
 
 # Calibration with the exact A treatment (feature disabled in both arms).
 python -m memorylab campaign --baseline "$CHROMIUM" \
   --experiment pa-adaptive-aa --source-dir "$CHROMIUM_SRC" \
+  --build-receipt "$RECEIPT" \
   --scenario release --pairs 5 --output results/pa001-aa-release-001
 
 python -m memorylab campaign --baseline "$CHROMIUM" \
   --experiment pa-adaptive --source-dir "$CHROMIUM_SRC" \
+  --build-receipt "$RECEIPT" \
   --calibration results/pa001-aa-release-001 \
   --scenario release --pairs 5 --output results/pa001-release-001
 open results/pa001-release-001/report.html
@@ -124,7 +132,7 @@ Defaults are provisional screening thresholds to validate against A/A; not claim
 | Page state / integrity | All pages must retain marker, buffers, DOM count, checksum and accept clicks |
 | Evidence | Complete telemetry, matching host, workload, protocol, browser product and stable variants; no partial campaigns |
 
-Status: `PASS_SCREENING`, `NO_GO`, `INCONCLUSIVE`, `CALIBRATION`, or `DIAGNOSTIC_ONLY`. Only headed macOS no-trace candidate comparisons with a matching low-noise A/A calibration can pass screening. CPU is an observed cumulative lower bound (short-lived missed processes are not counted); the latency probe includes automation and input dispatch but is not INP. Real-world replay, patch activation and repeatability checks remain required for promotion.
+Status: `PASS_SCREENING`, `NO_GO`, `INCONCLUSIVE`, `CALIBRATION`, or `DIAGNOSTIC_ONLY`. Only headed macOS no-trace candidate comparisons with a matching low-noise A/A calibration can pass screening. Pinned feature experiments also require a matching build receipt. An experimental C++ patch is not promoted by a screening result: inspect runtime feature activation and repeat independently. CPU is an observed cumulative lower bound (short-lived missed processes are not counted); the latency probe includes automation and input dispatch but is not INP. Real-world replay, patch activation and repeatability checks remain required for promotion.
 
 Results are never overwritten by a new campaign. Recompute the decision against persisted raw evidence:
 
@@ -135,3 +143,12 @@ python -m memorylab report results/pa001-release-001
 Each campaign contains report.html, comparison.json, campaign.json, and one directory per pair/variant: manifest.json, samples.jsonl, latencies.json, page-checks.json, timeline.html, and optional MemoryInfra trace and dump index. Invalid/partial evidence cannot pass. Exit 2 indicates no-go, inconclusive or execution/preflight failure; inspect reports.
 
 See [methodology](docs/METHODOLOGY.md) and [roadmap](docs/ROADMAP.md).
+
+## 6. Cross-campaign dashboard
+
+```bash
+python -m memorylab dashboard --results results --output results/ledger.html
+open results/ledger.html
+```
+
+The ledger recomputes results from raw evidence, groups only comparable baseline/treatment protocols and displays a Pareto frontier across idle footprint, input latency and observed CPU. The thresholds favor memory reduction; CPU-only gains remain visible but are not memory-screening passes. See the low-level guide for GPU, V8, simulated pressure and Korgis co-load scenarios.

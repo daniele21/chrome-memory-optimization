@@ -73,3 +73,27 @@ for(const s of data){if(s.total===null){pen=false;continue}let xx=x(s.t),yy=y(s.
 ctx.fillText('seconds',908,348);ctx.fillText('0',64,348);ctx.fillText(tmax.toFixed(1),951,348);
 </script><h2>Samples by process type</h2><table><thead><tr><th>Seconds</th><th>Phase</th><th>Total MiB</th>"""
     + names + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>")
+
+
+def memorylab_events(trace):
+    """Output exact event args and observed timestamp/pid, not inferred RAM savings."""
+    names={"MemoryLab.PA.Reclaim","MemoryLab.PA.BackgroundReclaim","MemoryLab.PA.BackgroundBaseline",
+           "MemoryLab.Blink.PressureBudget","MemoryLab.GPU.PressureBudget","MemoryLab.MC.Update"}
+    events=trace.get("traceEvents")
+    if not isinstance(events,list):
+        raise ValueError("Expected Chrome traceEvents JSON")
+    return [{"name":e["name"],"pid":e.get("pid"),"timestamp_us":e.get("ts"),"args":e.get("args",{})}
+            for e in events if e.get("name") in names]
+
+
+def extract_events(trace_path, out):
+    events=memorylab_events(json.loads(Path(trace_path).read_text()))
+    counts={}
+    for event in events:
+        counts[event["name"]]=counts.get(event["name"],0)+1
+    result={"status":"EVENTS_OBSERVED" if events else "NO_EVENTS_OBSERVED",
+            "counts":counts,"events":events,
+            "note":"Trace-only evidence. Empty events are not activation. Decommitted bytes are not unique physical RAM savings."}
+    with Path(out).open("x") as f:
+        json.dump(result,f,indent=2)
+    return result

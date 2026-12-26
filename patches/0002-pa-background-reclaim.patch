@@ -1,0 +1,162 @@
+--- a/base/allocator/partition_alloc_support.cc
++++ b/base/allocator/partition_alloc_support.cc
+@@ -146,6 +146,10 @@
+ // paste this minute.
+ constexpr base::TimeDelta kFirstPAPurgeOrReclaimDelay = base::Minutes(1);
+ 
++#if BUILDFLAG(IS_MAC)
++BASE_FEATURE(kMemoryLabBackgroundReclaim, FEATURE_DISABLED_BY_DEFAULT);
++#endif
++
+ #if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC)
+ // Only tolerate up to |total_size_of_committed_pages >>
+ // k***MaxEmptySlotSpansDirtyBytesShift| dirty bytes in empty slot
+@@ -270,13 +274,52 @@
+ }
+ 
+ void MemoryReclaimerSupport::SetForegrounded(bool in_foreground) {
++  if (in_foreground_ != in_foreground) {
++    ++memory_lab_background_generation_;
++  }
+   in_foreground_ = in_foreground;
+   if (in_foreground_) {
+     MaybeScheduleTask();
+   }
+ }
+ 
++void MemoryReclaimerSupport::StartMemoryLabBackgroundReclaim() {
++  if (in_foreground_) {
++    return;
++  }
++  const uint64_t generation = ++memory_lab_background_generation_;
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&MemoryReclaimerSupport::RunMemoryLabBackgroundReclaim,
++                     base::Unretained(this), generation),
++      base::Seconds(3));
++}
++
++void MemoryReclaimerSupport::RunMemoryLabBackgroundReclaim(
++    uint64_t generation) {
++  if (in_foreground_ || generation != memory_lab_background_generation_) {
++    return;
++  }
++  const auto start = base::TimeTicks::Now();
++  const size_t decommitted = ::partition_alloc::MemoryReclaimer::Instance()
++                                 ->ReclaimFastAndGetDecommittedBytes();
++  TRACE_EVENT_INSTANT("base", "MemoryLab.PA.BackgroundReclaim",
++                      "decommitted_bytes", static_cast<uint64_t>(decommitted),
++                      "elapsed_us",
++                      (base::TimeTicks::Now() - start).InMicroseconds(),
++                      "next_interval_us", base::Seconds(15).InMicroseconds(),
++                      "foreground", false);
++  // Use a normal delayed task instead of an idle task, but never loop faster
++  // than the delay or bypass foreground cancellation.
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&MemoryReclaimerSupport::RunMemoryLabBackgroundReclaim,
++                     base::Unretained(this), generation),
++      base::Seconds(15));
++}
++
+ void MemoryReclaimerSupport::ResetForTesting() {
++  ++memory_lab_background_generation_;
+   task_runner_ = nullptr;
+   has_pending_task_ = false;
+   in_foreground_ = true;
+@@ -1660,11 +1703,26 @@
+   // in the meantime, the worst case is a few more system calls.
+   //
+   // TODO(lizeb): Remove once/if the behavior of idle tasks changes.
+-  base::PostDelayedMemoryReductionTask(
+-      base::SingleThreadTaskRunner::GetCurrentDefault(), FROM_HERE,
+-      base::BindOnce(
+-          [] { ::partition_alloc::MemoryReclaimer::Instance()->ReclaimAll(); }),
+-      base::Seconds(10));
++#if BUILDFLAG(IS_MAC)
++  if (base::FeatureList::IsEnabled(kMemoryLabBackgroundReclaim)) {
++    MemoryReclaimerSupport::Instance().StartMemoryLabBackgroundReclaim();
++  } else
++#endif
++  {
++    base::PostDelayedMemoryReductionTask(
++        base::SingleThreadTaskRunner::GetCurrentDefault(), FROM_HERE,
++        base::BindOnce(
++            [] {
++              const auto start = base::TimeTicks::Now();
++              const size_t bytes = ::partition_alloc::MemoryReclaimer::Instance()
++                                       ->ReclaimAllAndGetDecommittedBytes();
++              TRACE_EVENT_INSTANT("base", "MemoryLab.PA.BackgroundBaseline",
++                                  "decommitted_bytes", static_cast<uint64_t>(bytes),
++                                  "elapsed_us",
++                                  (base::TimeTicks::Now() - start).InMicroseconds());
++            }),
++        base::Seconds(10));
++  }
+ 
+ #endif  // PA_CONFIG(THREAD_CACHE_SUPPORTED)
+   if (features::ShouldAdjustPartitionAllocSizeWhenInForeground()) {
+--- a/base/allocator/partition_alloc_support.h
++++ b/base/allocator/partition_alloc_support.h
+@@ -6,6 +6,7 @@
+ #define BASE_ALLOCATOR_PARTITION_ALLOC_SUPPORT_H_
+ 
+ #include <atomic>
++#include <cstdint>
+ #include <map>
+ #include <memory>
+ #include <string>
+@@ -291,6 +292,8 @@
+   ~MemoryReclaimerSupport();
+   void Start(scoped_refptr<TaskRunner> task_runner);
+   void SetForegrounded(bool in_foreground);
++  // Renderer main sequence only. A generation invalidates stale delayed tasks.
++  void StartMemoryLabBackgroundReclaim();
+ 
+   void ResetForTesting();
+   bool has_pending_task_for_testing() const { return has_pending_task_; }
+@@ -303,10 +306,12 @@
+  private:
+   void Run();
+   void MaybeScheduleTask(TimeDelta delay = TimeDelta());
++  void RunMemoryLabBackgroundReclaim(uint64_t generation);
+ 
+   scoped_refptr<TaskRunner> task_runner_;
+   bool in_foreground_ = true;
+   bool has_pending_task_ = false;
++  uint64_t memory_lab_background_generation_ = 0;
+ };
+ 
+ // The function here is called right before crashing with
+--- a/base/allocator/partition_alloc_support_unittest.cc
++++ b/base/allocator/partition_alloc_support_unittest.cc
+@@ -438,6 +438,29 @@
+   EXPECT_EQ(1u, task_environment_.GetPendingMainThreadTaskCount());
+ }
+ 
++TEST_F(MemoryReclaimerSupportTest, MemoryLabBackgroundCancelsOnForeground) {
++  auto& instance = MemoryReclaimerSupport::Instance();
++  instance.SetForegrounded(false);
++  instance.StartMemoryLabBackgroundReclaim();
++  EXPECT_EQ(1u, task_environment_.GetPendingMainThreadTaskCount());
++  instance.SetForegrounded(true);
++  task_environment_.FastForwardBy(base::Seconds(3));
++  EXPECT_EQ(0u, task_environment_.GetPendingMainThreadTaskCount());
++}
++
++TEST_F(MemoryReclaimerSupportTest, MemoryLabBackgroundRepeatsThenStops) {
++  auto& instance = MemoryReclaimerSupport::Instance();
++  instance.SetForegrounded(false);
++  instance.StartMemoryLabBackgroundReclaim();
++  task_environment_.FastForwardBy(base::Seconds(3));
++  EXPECT_EQ(1u, task_environment_.GetPendingMainThreadTaskCount());
++  task_environment_.FastForwardBy(base::Seconds(15));
++  EXPECT_EQ(1u, task_environment_.GetPendingMainThreadTaskCount());
++  instance.SetForegrounded(true);
++  task_environment_.FastForwardBy(base::Seconds(15));
++  EXPECT_EQ(0u, task_environment_.GetPendingMainThreadTaskCount());
++}
++
+ TEST(PartitionAllocSupportTest, GetProcessTypeIdentifierBrowser) {
+   test::ScopedCommandLine scoped_command_line;
+   EXPECT_EQ("browser", GetProcessTypeIdentifier());

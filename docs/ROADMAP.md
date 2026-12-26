@@ -1,15 +1,17 @@
 # Roadmap: evidence before changing Chromium
 
-| ID | Stage | Hypothesis | Validation | Status |
-|---|---|---|---|---|
-| LAB-001 | Native process monitor, workload, paired report | Repeatability sufficient for 5% / 64 MiB screen | A/A; stable metadata, complete samples, no state loss | Implemented, native Mac pilot pending |
-| LAB-002 | MemoryInfra trace and raw allocator extraction | Attribution distinguishes live allocation from reclaimable retention | Cross-check footprint and ownership, trace overhead separate | Implemented, native trace pilot pending |
-| PA-001 | Existing adaptive reclaim interval | Better footprint/CPU trade-off | AB/BA release, multi-window, multi-tab; trace activation | Candidate wired, not qualified |
-| PA-002 | Byte yield + duration telemetry | Reclaim scheduling misses idle opportunities | Sample current cadence/yield; compare same upstream instrumented A/A | Planned, requires pinned source |
-| PA-003 | Reclaim by background state | Idle renderers retain recoverable memory | Patch flag, paired tests / CPU and latency guards | Blocked on PA-002 evidence |
-| MC-001 | Memory coordinator consumer budgets | Cache retention dominates inactive footprint | Component-level effective size and replay | Planned |
-| V8-001 | GC slack | Idle heaps retain committed pages above live objects | Heap and GC traces, no active-tab jank | Investigate only |
-| GPU-001 | Graphics resource cache | High GPU memory after windows become inactive | GPU ownership metrics, redraw correctness | Investigate only |
-| PERF-001 | Korgis co-load | Browser memory changes improve local LLM concurrency | Native memory, swap, token/s, model latency | Planned |
+| ID | Stage | Validation | Status |
+|---|---|---|---|
+| LAB-001 | Native process monitor, workload, paired report | A/A; stable metadata, complete samples, no state loss | Implemented; native Mac pilot pending |
+| LAB-002 | MemoryInfra trace and raw allocator extraction | Cross-check footprint and ownership, trace overhead separate | Implemented; native trace pilot pending |
+| PA-001 | Upstream adaptive reclaim interval | AB/BA release, multi-window, multi-tab; trace activation | Candidate wired; unqualified |
+| PA-002 | Byte yield + duration telemetry | Sample current cadence/yield; compare same upstream instrumented A/A | C++ patch + trace extractor; build pending |
+| PA-003 | Background renderer reclaim policy | Patch flag, paired tests / CPU and latency guards, cancellation tests | C++ patch and focused native tests; build pending |
+| MC-001 | Blink consumer cache budget | Component effective size, simulated moderate pressure and image workload | C++ patch; build pending |
+| MC-002 | Coordinator-side cache budget and dispatch trace | Verify requested vs effective limit; pressure simulation and image workload | C++ patch; build pending |
+| V8-001 | Memory reducer delay | JS object churn, heap and GC traces, no active-tab jank | Pinned upstream flag wired; build pending |
+| GPU-001 | Graphics shader cache | GPU ownership metrics, cache events, redraw correctness | C++ patch + WebGL workload; build pending |
+| PERF-001 | Korgis co-load | Native memory, swap, TTFT, E2E tok/s, equal token workloads | Loopback SSE benchmark + guards; live server pilot pending |
+| LAB-003 | Campaign ledger and Pareto | Recompute raw evidence, compatible baseline/protocol only | Implemented; real campaigns pending |
 
-No patch is accepted without: exact upstream/build provenance; a falsifiable hypothesis; A/A calibration; paired raw evidence and report; correctness, security and performance guards; runtime confirmation; rollback flag; second independent run. Do not run local/self-hosted runner workflows from public PRs. Local runs are explicit; no remote runner credentials or user data belong in this public repo.
+No patch is accepted without exact upstream/build provenance; a falsifiable hypothesis; A/A calibration; paired raw evidence and report; correctness, security and performance guards; runtime confirmation; rollback flag; second independent run. Do not run local/self-hosted runner workflows from public PRs. Local runs are explicit; no remote runner credentials or user data belong in this public repo.

@@ -21,7 +21,7 @@
 5. Check on release, multi-tab and multi-window. Report A/B medians, within-pair changes, spread, full raw series, failure cases and guards. Do not cherry-pick or silently drop a failed run.
 6. If screening passes, repeat independently with real application replay (sanitized, user-provided), longer idle, CPU/energy and swap/pressure stress, and actual user interactions. Validate no lost state, reloads or crashes. Do not expose debug endpoint or disable browser sandbox/site isolation.
 7. Promote only after a result is reproducible and low-level evidence confirms the mechanism. Record accepted/rejected/inconclusive in the experiment registry. Use A/A variation as a minimum detectable effect; the CLI also requires matching A/A calibration for PASS_SCREENING and rejects idle variability comparable to the threshold or observed gain, as well as excessive peak/CPU/latency noise. This is not a formal confidence interval.
-8. For Korgis integration, use separate co-load campaign with fixed model, context, prompt, repeat count, runtime settings; measure tokens/s and startup latency alongside memory. Not implemented in v0.1.
+8. For Korgis integration, use separate co-load campaign with fixed model, context, prompt, repeat count, runtime settings; measure tokens/s and startup latency alongside memory. Implemented in v0.2 as an optional loopback SSE OpenAI-compatible co-load with fixed prompt, requested model, token budget, usage validation, TTFT and end-to-end tokens/s. The server must already be running with the exact model loaded. Do not mix browser-only and co-load results; the guard rejects different token workloads and throughput/TTFT regressions.
 
 ## Diagnostic mapping
 
